@@ -16,14 +16,57 @@ final class Rates{
 
     private const ECB_RATES_URL='https://data-api.ecb.europa.eu/service/data/EXR/D..EUR.SP00.A?format=csvdata&startPeriod={START}&endPeriod={END}';
     private const ECB_TIMEZONE='CET';
+    private const ECB_TIMEOUT=10;   // seconds
+    // currency names as provided by the ECB for 2020-01-15, they are available without a request to the ECB
+    private const CURRENCIES=[
+        'EUR'=>'Euro',
+        'ARS'=>'Argentine peso/Euro',
+        'AUD'=>'Australian dollar/Euro',
+        'BGN'=>'Bulgarian lev/Euro',
+        'BRL'=>'Brazilian real/Euro',
+        'CAD'=>'Canadian dollar/Euro',
+        'CHF'=>'Swiss franc/Euro',
+        'CNY'=>'Chinese yuan renminbi/Euro',
+        'CZK'=>'Czech koruna/Euro',
+        'DKK'=>'Danish krone/Euro',
+        'DZD'=>'Algerian dinar/Euro',
+        'GBP'=>'UK pound sterling/Euro',
+        'HKD'=>'Hong Kong dollar/Euro',
+        'HRK'=>'Croatian kuna',
+        'HUF'=>'Hungarian forint/Euro',
+        'IDR'=>'Indonesian rupiah/Euro',
+        'ILS'=>'Israeli shekel/Euro',
+        'INR'=>'Indian rupee/Euro',
+        'ISK'=>'Iceland krona/Euro',
+        'JPY'=>'Japanese yen/Euro',
+        'KRW'=>'Korean won (Republic)/Euro',
+        'MAD'=>'Moroccan dirham/Euro',
+        'MXN'=>'Mexican peso/Euro',
+        'MYR'=>'Malaysian ringgit/Euro',
+        'NOK'=>'Norwegian krone/Euro',
+        'NZD'=>'New Zealand dollar/Euro',
+        'PHP'=>'Philippine peso/Euro',
+        'PLN'=>'Polish zloty/Euro',
+        'RON'=>'Romanian leu/Euro',
+        'RUB'=>'Russian rouble/Euro',
+        'SEK'=>'Swedish krona/Euro',
+        'SGD'=>'Singapore dollar/Euro',
+        'THB'=>'Thai baht/Euro',
+        'TRY'=>'Turkish lira/Euro',
+        'TWD'=>'New Taiwan dollar/Euro',
+        'USD'=>'US dollar/Euro',
+        'ZAR'=>'South African rand/Euro',
+    ];
     
     private $oc=[];
 
-    private $currencies=['EUR'=>'Euro'];
+    private $currencies=self::CURRENCIES;
+
+    // ECB data already loaded, used by all instances if the data can't be saved as file
+    private static $csvCache=[];
 
     function __construct()
     {
-        $this->getRates(new \DateTime('2020-01-15'));
     }
 
     /**
@@ -82,25 +125,28 @@ final class Rates{
         $url=str_replace('{END}',$dateTime->format('Y-m-d'),$url);
         // get rates
         $rates=['DateTime'=>$dateTime,'EUR'=>1];
-        $dir=str_replace('\src\php','\src\data',__DIR__);
-        if (!is_dir($dir)){mkdir($dir);}
-        $ratesFileName=$dir.'/'.$dateTime->format('Y-m-d').'_rates.csv';
-        if (!is_file($ratesFileName)){
-            $csv=@file_get_contents($url);
+        $date=$dateTime->format('Y-m-d');
+        $ratesFileName=$this->getCacheDir().'/'.$date.'_rates.csv';
+        $ratesRaw=[];
+        if (isset(self::$csvCache[$date])){
+            $ratesRaw=$this->csv2arr(self::$csvCache[$date]);
+        } else if (!$dontUseLocalCache && is_file($ratesFileName)){
+            $ratesRaw=$this->csv2arr((string)@file_get_contents($ratesFileName));
+        }
+        if (empty($ratesRaw)){
+            $csv=@file_get_contents($url,FALSE,stream_context_create(['http'=>['timeout'=>self::ECB_TIMEOUT]]));
             if ($csv===FALSE){
                 throw new \Exception('E005: Failed to receive data from "'.$url.'"');
             } else if (empty($csv)){
-                throw new \Exception('E003: No rates available for this date "'.$dateTime->format('Y-m-d').'".');
-            } else if ($dontUseLocalCache){
-                // don't cache as csv-file
-            } else {
-                file_put_contents($ratesFileName,$csv);
+                throw new \Exception('E003: No rates available for this date "'.$date.'".');
             }
-        }
-        if ($dontUseLocalCache){
-            $ratesRaw=$this->csvFile2arr($url);
-        } else {
-            $ratesRaw=$this->csvFile2arr($ratesFileName);
+            $ratesRaw=$this->csv2arr($csv);
+            if (empty($ratesRaw)){
+                throw new \Exception('E004: Invalid data received from "'.$url.'"');
+            }
+            if (!$dontUseLocalCache && !$this->saveCacheFile($ratesFileName,$csv)){
+                self::$csvCache[$date]=$csv;
+            }
         }
         foreach($ratesRaw as $rate){
             $this->currencies[$rate['UNIT']]=str_replace('Euro/','',$rate['TITLE']);
@@ -113,19 +159,52 @@ final class Rates{
         return $rates;
     }
 
-    private function csvFile2arr(string $fileName):array
+    private function getCacheDir():string
+    {
+        $dir=str_replace('\src\php','\src\data',__DIR__);
+        if (!is_dir($dir)){@mkdir($dir);}
+        return $dir;
+    }
+
+    /**
+     * Saves the ECB data for later requests. The cache is optional: if the directory is not writable, e.g. because the package
+     * was installed by a different user than the web server user, the data is used without saving it.
+     *
+     * @return bool TRUE if the file was saved
+     */
+    private function saveCacheFile(string $fileName,string $csv):bool
+    {
+        if (!is_writable(dirname($fileName))){return FALSE;}
+        // other requests must never read an incomplete file
+        $tmpFileName=$fileName.'.'.bin2hex(random_bytes(6)).'.tmp';
+        if (@file_put_contents($tmpFileName,$csv)!==strlen($csv) || !@rename($tmpFileName,$fileName)){
+            @unlink($tmpFileName);
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    /**
+     * @return array The rows of the csv-data with the column names as keys or an empty array if the data is invalid
+     */
+    private function csv2arr(string $csv):array
     {
         $resultArr=[];
         $columns=[];
-        $file=fopen($fileName,"r");
-        if ($file===FALSE){
-            return ['Error'=>'E004: Failed to open file'.$fileName];
-        }
-        while (($data=fgetcsv($file))!==FALSE)
+        $file=fopen('php://memory','r+');
+        fwrite($file,$csv);
+        rewind($file);
+        while (($data=fgetcsv($file,NULL,',','"','\\'))!==FALSE)
         {
             if (empty($columns)){
-                foreach($data as $index=>$value){$columns[$index]=$value;}
+                $columns=$data;
+                if (array_diff(['UNIT','TITLE','OBS_VALUE'],$columns)){break;}
                 continue;
+            }
+            if (count($data)!==count($columns)){
+                // incomplete data
+                $resultArr=[];
+                break;
             }
             $resultArr[]=array_combine($columns,$data);
         }

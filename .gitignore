@@ -1,3 +1,6 @@
 /vendor/*
 /.vscode/*
 composer.lock
+*_rates.csv
+*_exceptionsLog.json
+/src/log/

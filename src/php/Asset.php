@@ -72,7 +72,8 @@ final class Asset{
 
     private $asset=[
         'string'=>'',
-        'value'=>0
+        'value'=>0,
+        'Error'=>'',
     ];
     
     function __construct(float $value=0,string $unit=self::DEFAULT_UNIT,\DateTime|NULL $dateTime=NULL)
@@ -268,9 +269,18 @@ final class Asset{
 
     private function getExchangeRateArr(string $fromUnit,string $toUnit,\DateTime|NULL $conversionDateTime=NULL):array
     {
+        if ($fromUnit===$toUnit){
+            // no conversion, no rates required
+            $rate=['dateTime'=>$conversionDateTime,'unit'=>$toUnit,'value'=>1];
+            return ['rates'=>[$fromUnit=>[$toUnit=>'1']],'source'=>$rate,'target'=>$rate];
+        }
         $rates=new Rates();
         $sourceRate=$rates->getRate($conversionDateTime,$fromUnit);
         $targetRate=$rates->getRate($conversionDateTime,$toUnit);
+        if (empty($sourceRate['value']) || empty($targetRate['value'])){
+            // rate missing, e.g. ECB not available -> conversion is not possible
+            return ['rates'=>[],'source'=>$sourceRate,'target'=>$targetRate];
+        }
         $exchageRate=[];
         $exchageRate['EUR'][$fromUnit]=strval($sourceRate['value']);
         $exchageRate['EUR'][$toUnit]=strval($targetRate['value']);
@@ -289,13 +299,15 @@ final class Asset{
             $exchageRateArr=$exchangeRateResult['rates'];
             $sourceRate=$exchangeRateResult['source'];
             $targetRate=$exchangeRateResult['target'];
-            $exchange = new FixedExchange($exchageRateArr);
-            $converter = new Converter($this->currencies, $exchange);
-            $this->asset['money'] = $converter->convert($this->asset['money'], new Currency($unit));
-            // update asset value, unit and dateTime
-            $this->asset['value']=$this->valueFromMoney($this->asset['money']);
-            $this->asset['unit']=$unit;
-            $this->asset['string']='';
+            if (!empty($exchageRateArr)){
+                $exchange = new FixedExchange($exchageRateArr);
+                $converter = new Converter($this->currencies, $exchange);
+                $this->asset['money'] = $converter->convert($this->asset['money'], new Currency($unit));
+                // update asset value, unit and dateTime
+                $this->asset['value']=$this->valueFromMoney($this->asset['money']);
+                $this->asset['unit']=$unit;
+                $this->asset['string']='';
+            } // else: rate missing, value and unit stay unchanged and the error is set below
             // errors and warnings
             if (isset($sourceRate['Error'])){$errors[]=$sourceRate['Error'];}
             if (isset($targetRate['Error'])){$errors[]=$targetRate['Error'];}
@@ -353,8 +365,12 @@ final class Asset{
         $moneyParser = new DecimalMoneyParser($this->currencies);
         $toAddAsset['money'] = $moneyParser->parse($toAddAsset['value string'],new \Money\Currency($unit));
         // convert toAddAsset to target unit
+        $dateTime=$dateTime??clone $this->asset['dateTime'];
         $exchangeRateResult=$this->getExchangeRateArr($unit,$this->asset['unit'],$dateTime);
         $exchageRateArr=$exchangeRateResult['rates'];
+        if (empty($exchageRateArr)){
+            throw new \Exception($exchangeRateResult['source']['Error']??$exchangeRateResult['target']['Error']??'E107: Exchange rate missing');
+        }
         $exchange = new FixedExchange($exchageRateArr);
         $converter = new Converter($this->currencies, $exchange);
         $money = $converter->convert($toAddAsset['money'], new Currency($this->asset['unit']));
